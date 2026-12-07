@@ -60193,6 +60193,17 @@ function ReportVerificationPage() {
   const [loading, setLoading] = E.useState(!0);
   const [tab, setTab] = E.useState("baseline");
   const cardElements = E.useRef({});
+  // Region picker — managers can filter verification data by region. Supervisors
+  // are already scoped to their assigned regions via assignedMarkets, so the
+  // picker is only shown to managers and defaults to "all".
+  const [dashRegion, setDashRegion] = E.useState("all");
+  // Final Report section state:
+  //   finalFilter — which category list is expanded/active
+  //     ("matched" | "mismatch" | "notsubmitted" | "nobaseline" | "all")
+  //   finalMarketFilter — when set, click a market name to narrow the Match
+  //     Results tab to that single market. null = no market filter.
+  const [finalFilter, setFinalFilter] = E.useState("all");
+  const [finalMarketFilter, setFinalMarketFilter] = E.useState(null);
 
   const myMarketIds = E.useMemo(() => new Set((assignedMarkets || []).map(mk => mk.id)), [assignedMarkets]);
   const myRegions = E.useMemo(() => {
@@ -60290,12 +60301,21 @@ function ReportVerificationPage() {
 
   E.useEffect(() => { load() }, [dateStr, e?.id, myMarketIds.size, myRegions.size]);
 
-  // Show ALL markets (managers) or all assigned markets (supervisors).
-  // Don't filter by team — markets may have any team value (MO, MS, PO, or null).
+  // Markets shown on this verification page: MO + PO only. MS markets are
+  // excluded — verification is for MO/PO managers and MO supervisors. For
+  // managers, also narrow by the selected region picker.
   const myMarkets = E.useMemo(() => {
-    if (isManager) return markets;
-    return assignedMarkets || [];
-  }, [markets, assignedMarkets, isManager]);
+    const isMoOrPo = mk => mk && mk.team !== "MS";
+    if (isManager) {
+      if (dashRegion === "all") return markets.filter(isMoOrPo);
+      return markets.filter(mk => isMoOrPo(mk) && mk.region === dashRegion);
+    }
+    return (assignedMarkets || []).filter(isMoOrPo);
+  }, [markets, assignedMarkets, isManager, dashRegion]);
+
+  // Set of market ids visible under the current region filter — used to scope
+  // match results (MO + PO reports) and the summary to the selected region too.
+  const visibleMarketIds = E.useMemo(() => new Set(myMarkets.map(mk => mk.id)), [myMarkets]);
 
   // Update a baseline draft field. stockType = "new_stock" | "normal_stock" | "faulty"
   // field = "smart" | "tpos" | "mpos"
@@ -60593,7 +60613,12 @@ function ReportVerificationPage() {
   // zeros when extractMatchBreakdown couldn't find the data). The breakdown
   // (Smart/TPOS/MPOS per stock type) is computed on-demand in renderMatchCard
   // via extractMatchBreakdown, only for display purposes.
-  const enrichedMatches = moMatches;
+  //
+  // Region filter: managers (who see all regions) can narrow results to a
+  // single region. We filter by market_id against visibleMarketIds, which is
+  // derived from myMarkets (already region-scoped). For supervisors this set
+  // equals their assigned markets, so behavior is unchanged.
+  const enrichedMatches = E.useMemo(() => moMatches.filter(r => visibleMarketIds.has(r.market_id) && r.report_type !== "MS"), [moMatches, visibleMarketIds]);
 
   const summary = E.useMemo(() => {
     const moRows = enrichedMatches.filter(r => r.report_type === "MO");
@@ -60601,8 +60626,61 @@ function ReportVerificationPage() {
     const matched = enrichedMatches.filter(r => r.baseline_exists && !isRowMismatch(r)).length;
     const mismatch = enrichedMatches.filter(r => isRowMismatch(r)).length;
     const noBaseline = enrichedMatches.filter(r => !r.baseline_exists).length;
-    return { total: enrichedMatches.length, mo: moRows.length, po: poRows.length, matched, mismatch, noBaseline, baselines: baselines.length };
-  }, [enrichedMatches, baselines]);
+    // baselines are also region-scoped for the manager view
+    const regionBaselines = baselines.filter(b => visibleMarketIds.has(b.market_id));
+    return { total: enrichedMatches.length, mo: moRows.length, po: poRows.length, matched, mismatch, noBaseline, baselines: regionBaselines.length };
+  }, [enrichedMatches, baselines, visibleMarketIds]);
+
+  // === Final Report — categorized market lists for the selected date/region ===
+  //   matched     : submitted AND baseline set AND all fields match
+  //   mismatch    : submitted AND baseline set AND any field differs (Not Matched)
+  //   nobaseline  : submitted but no POSP stock baseline set (POSP Not Set)
+  //   notsubmitted: market has no MO/PO report for this date at all (Not Submitted)
+  // Each entry carries the market object plus (for submitted ones) the match row.
+  const finalReport = E.useMemo(() => {
+    const byMarket = new Map();          // market_id -> { market, row }
+    myMarkets.forEach(mk => byMarket.set(mk.id, { market: mk, row: null }));
+    enrichedMatches.forEach(r => {
+      const entry = byMarket.get(r.market_id);
+      if (entry) entry.row = r;
+    });
+    const matched = [], mismatch = [], nobaseline = [], notsubmitted = [];
+    byMarket.forEach(({ market, row }) => {
+      if (!row) { notsubmitted.push(market); return; }
+      if (!row.baseline_exists) { nobaseline.push(market); return; }
+      if (isRowMismatch(row)) { mismatch.push(market); return; }
+      matched.push(market);
+    });
+    return { matched, mismatch, nobaseline, notsubmitted };
+  }, [myMarkets, enrichedMatches]);
+
+  // Helper: copy a categorized market list to the clipboard
+  const copyFinalList = async (rows, title) => {
+    if (!rows.length) { ui.error("Nothing to copy"); return; }
+    const lines = [`${title} — ${dateStr}${dashRegion !== "all" ? " · " + dashRegion : ""}`, ""];
+    rows.forEach((mk, i) => {
+      const team = mk.team === "PO" ? "PO" : "MO";
+      lines.push(`${i + 1}. [${team}] ${mk.name}${mk.city ? " (" + mk.city + ")" : ""}${mk.region ? " · " + mk.region : ""}`);
+    });
+    try {
+      const ok = await copyReportToClipboard(lines.join("\n"));
+      ok ? ui.success(`Copied ${rows.length} market(s) to clipboard`) : ui.info("Copy failed");
+    } catch { ui.error("Failed to copy"); }
+  };
+  // Helper: copy a single market name (used by the per-market Copy button)
+  const copyOneMarket = async (mk) => {
+    try {
+      const ok = await copyReportToClipboard(mk.name);
+      ok ? ui.success("Market name copied") : ui.info("Copy failed");
+    } catch { ui.error("Failed to copy"); }
+  };
+
+  // Match results narrowed to the single market chosen from the Final Report
+  // section. Falls back to the full enrichedMatches when no market is selected.
+  const finalMarketFiltered = E.useMemo(
+    () => finalMarketFilter ? enrichedMatches.filter(r => r.market_id === finalMarketFilter) : enrichedMatches,
+    [enrichedMatches, finalMarketFilter]
+  );
 
   // === POSP Stock entry card — 4 stock types (New, Normal=Repaired+R&R, Faulty, NEW01) ===
   const renderBaselineCard = (mk) => {
@@ -60879,6 +60957,19 @@ function ReportVerificationPage() {
         m.jsx("p", { className: "text-xs text-gray-400 mt-1", children: "Fill POSP stock for your markets first, then verify MO and PO reports against them. Mismatches show a discrepancy write-up." })
       ]}),
 
+      // Region picker — managers can filter all verification data by region.
+      // Supervisors are already scoped to their assigned regions, so the
+      // picker is hidden for them (their region access is shown instead).
+      isManager && !noMarketsAssigned && m.jsx("div", {
+        className: "flex flex-wrap gap-1.5",
+        children: ["all", "NORTHCENTRAL", "NORTHEAST", "NORTHWEST", "LAGOS", "SOUTHSOUTH", "SOUTHEAST", "SOUTHWEST"].map(reg => m.jsx("button", {
+          onClick: () => setDashRegion(reg),
+          className: `text-[10px] font-bold uppercase px-2.5 py-1.5 rounded-lg border transition-all
+            ${dashRegion === reg ? (reg === "all" ? "bg-gray-700 text-white border-gray-700" : "bg-purple-600 text-white border-purple-600") : (reg === "all" ? "bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100" : "bg-purple-50 text-purple-600 border-purple-200 hover:bg-purple-100")}`,
+          children: reg === "all" ? "All Regions" : reg
+        }, reg))
+      }),
+
       noMarketsAssigned ? m.jsxs("div", { className: "bg-red-50 border border-red-200 rounded-xl p-4 flex items-start gap-3", children: [
         m.jsx(d2, { className: "text-red-500 shrink-0 mt-0.5", size: 18 }),
         m.jsxs("div", { children: [
@@ -60931,12 +61022,109 @@ function ReportVerificationPage() {
         m.jsxs("div", { className: "space-y-3", children: [
           m.jsxs("div", { className: "flex items-center gap-2 mb-1", children: [
             m.jsx(ao, { className: "text-emerald-500", size: 16 }),
-            m.jsxs("h3", { className: "text-sm font-bold text-gray-800", children: ["Match Results — ", dateStr, m.jsxs("span", { className: "text-xs font-normal text-gray-400 ml-2", children: ["(", enrichedMatches.length, " report", enrichedMatches.length === 1 ? "" : "s", " · ", summary.mo, " MO · ", summary.po, " PO)"] })] })
+            m.jsxs("h3", { className: "text-sm font-bold text-gray-800", children: ["Match Results — ", dateStr, m.jsxs("span", { className: "text-xs font-normal text-gray-400 ml-2", children: ["(", finalMarketFilter ? finalMarketFiltered.length : enrichedMatches.length, " report", (finalMarketFilter ? finalMarketFiltered.length : enrichedMatches.length) === 1 ? "" : "s", " · ", summary.mo, " MO · ", summary.po, " PO)"] })] })
           ]}),
-          enrichedMatches.length === 0 ? m.jsxs(Je, { className: "p-10 text-center", children: [
+
+          // Market-name filter banner (shown when a market is selected from the
+          // Final Report section). Click X to clear and return to full list.
+          finalMarketFilter && (() => {
+            const mk = myMarkets.find(x => x.id === finalMarketFilter);
+            return m.jsxs("div", {
+              className: "flex items-center justify-between gap-2 bg-blue-50 border border-blue-200 rounded-lg px-3 py-2",
+              children: [
+                m.jsxs("p", { className: "text-xs font-medium text-blue-700", children: ["Filtered to: ", m.jsx("span", { className: "font-bold", children: mk ? mk.name : finalMarketFilter })] }),
+                m.jsxs("button", { onClick: () => setFinalMarketFilter(null), className: "text-[10px] font-bold uppercase px-2 py-1 rounded-md border border-blue-300 bg-white text-blue-600 hover:bg-blue-100", children: ["✕ Clear"] })
+              ]
+            });
+          })(),
+
+          (finalMarketFilter ? finalMarketFiltered : enrichedMatches).length === 0 ? m.jsxs(Je, { className: "p-10 text-center", children: [
             m.jsx("div", { className: "w-14 h-14 mx-auto mb-3 rounded-full bg-gray-100 flex items-center justify-center", children: m.jsx(ao, { className: "text-gray-300", size: 28 }) }),
-            m.jsx("p", { className: "text-sm font-medium text-gray-500", children: "No MO or PO reports submitted on this date" })
-          ]}) : m.jsx(m.Fragment, { children: enrichedMatches.map(row => renderMatchCard(row)) }),
+            m.jsx("p", { className: "text-sm font-medium text-gray-500", children: finalMarketFilter ? "No reports for this market on this date" : "No MO or PO reports submitted on this date" })
+          ]}) : m.jsx(m.Fragment, { children: (finalMarketFilter ? finalMarketFiltered : enrichedMatches).map(row => renderMatchCard(row)) }),
+
+          // === Final Report — categorized market lists ===
+          // Click a category chip to filter, click a market name to narrow the
+          // Match Results list to that market, or use Copy to copy the list.
+          m.jsxs(Je, {
+            className: "p-5 border-t-2 border-purple-200",
+            children: [
+              m.jsxs("div", {
+                className: "flex items-center justify-between mb-3 flex-wrap gap-2",
+                children: [
+                  m.jsxs("div", { children: [
+                    m.jsxs("h3", { className: "text-sm font-bold text-gray-800 flex items-center gap-2", children: [m.jsx(og, { className: "text-purple-500", size: 16 }), "Final Report — ", dateStr] }),
+                    m.jsx("p", { className: "text-[11px] text-gray-400 mt-0.5", children: "Click a market name to filter Match Results, or Copy to copy the list" })
+                  ]})
+                ]
+              }),
+              // Category chips
+              m.jsx("div", { className: "flex flex-wrap gap-1.5 mb-3", children: [
+                { key: "all", label: `All (${myMarkets.length})`, color: "gray" },
+                { key: "matched", label: `Matched (${finalReport.matched.length})`, color: "emerald" },
+                { key: "mismatch", label: `Not Matched (${finalReport.mismatch.length})`, color: "red" },
+                { key: "notsubmitted", label: `Not Submitted (${finalReport.notsubmitted.length})`, color: "amber" },
+                { key: "nobaseline", label: `POSP Not Set (${finalReport.nobaseline.length})`, color: "indigo" }
+              ].map(cat => {
+                const active = finalFilter === cat.key;
+                const styles = {
+                  gray: active ? "bg-gray-700 text-white border-gray-700" : "bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100",
+                  emerald: active ? "bg-emerald-500 text-white border-emerald-500" : "bg-emerald-50 text-emerald-600 border-emerald-200 hover:bg-emerald-100",
+                  red: active ? "bg-red-500 text-white border-red-500" : "bg-red-50 text-red-600 border-red-200 hover:bg-red-100",
+                  amber: active ? "bg-amber-500 text-white border-amber-500" : "bg-amber-50 text-amber-600 border-amber-200 hover:bg-amber-100",
+                  indigo: active ? "bg-indigo-500 text-white border-indigo-500" : "bg-indigo-50 text-indigo-600 border-indigo-200 hover:bg-indigo-100"
+                }[cat.color];
+                return m.jsx("button", {
+                  onClick: () => setFinalFilter(cat.key),
+                  className: `text-[10px] font-bold uppercase px-2.5 py-1.5 rounded-lg border transition-all ${styles}`,
+                  children: cat.label
+                }, cat.key);
+              })}),
+
+              // The active category's market list
+              (() => {
+                const lists = {
+                  all: { rows: myMarkets, title: "All Markets", color: "#374151" },
+                  matched: { rows: finalReport.matched, title: "Matched", color: "#15803d" },
+                  mismatch: { rows: finalReport.mismatch, title: "Not Matched", color: "#b91c1c" },
+                  notsubmitted: { rows: finalReport.notsubmitted, title: "Not Submitted", color: "#b45309" },
+                  nobaseline: { rows: finalReport.nobaseline, title: "POSP Not Set", color: "#4338ca" }
+                }[finalFilter];
+                return m.jsxs("div", { children: [
+                  m.jsxs("div", { className: "flex items-center justify-between mb-2", children: [
+                    m.jsxs("span", { className: "text-xs font-bold", style: { color: lists.color }, children: [lists.title, " (", lists.rows.length, ")"] }),
+                    lists.rows.length > 0 && m.jsxs("button", {
+                      onClick: () => copyFinalList(lists.rows, lists.title),
+                      className: "text-[10px] font-bold uppercase px-2 py-1 rounded-md border border-purple-300 bg-white text-purple-600 hover:bg-purple-50 inline-flex items-center gap-1",
+                      children: [m.jsx(uj, { size: 11 }), "Copy List"]
+                    })
+                  ]}),
+                  lists.rows.length === 0 ? m.jsx("p", { className: "text-xs text-gray-400 py-3 text-center", children: "No markets in this category" })
+                  : m.jsx("div", { className: "flex flex-wrap gap-1.5", children: lists.rows.map(mk => {
+                    const selected = finalMarketFilter === mk.id;
+                    return m.jsxs("div", {
+                      className: `inline-flex items-center gap-1 rounded-lg border text-[11px] font-medium px-2 py-1 transition-all
+                        ${selected ? "bg-blue-600 text-white border-blue-600" : "bg-white text-gray-700 border-gray-200 hover:border-purple-300 hover:bg-purple-50"}`,
+                      children: [
+                        m.jsx("button", {
+                          title: "Filter Match Results by this market",
+                          onClick: () => setFinalMarketFilter(selected ? null : mk.id),
+                          className: "cursor-pointer focus:outline-none",
+                          children: `${mk.name}${mk.region ? " · " + mk.region : ""}`
+                        }),
+                        m.jsx("button", {
+                          title: "Copy market name",
+                          onClick: () => copyOneMarket(mk),
+                          className: `shrink-0 ${selected ? "text-white/80 hover:text-white" : "text-gray-300 hover:text-purple-600"}`,
+                          children: m.jsx(uj, { size: 10 })
+                        })
+                      ]
+                    }, mk.id);
+                  })})
+                ]});
+              })()
+            ]
+          }),
 
           // === Summary section (always visible at the bottom) ===
           enrichedMatches.length > 0 && m.jsxs(Je, {
@@ -63952,23 +64140,36 @@ function MoPoManagerDashboard() {
   const [poReports, setPoReports] = E.useState([]);
   const [loading, setLoading] = E.useState(!0);
   const [dashRegion, setDashRegion] = E.useState("all");
+  // Submission status filter for the market/office grids:
+  //   "all"        → show every market/office (default)
+  //   "pending"    → show only "Yet to be Submitted" (no report for this date)
+  //   "submitted"  → show only markets/offices that have submitted today
+  const [statusFilter, setStatusFilter] = E.useState("all");
 
   const load = async () => {
     setLoading(!0);
     try {
-      const [mkts] = await Promise.all([za()]);
+      const mkts = await za();
       setMarkets(mkts);
-      // Fetch MO reports for the selected date
+      // Fetch MO-type reports for the selected date. Passing "MO" as the type
+      // arg scopes the query to type='MO' server-side (mirrors the supervisor
+      // dashboard) — without it Pl returns ALL report types for the date, which
+      // made the submitted/pending sets overlap and the two copies look alike.
       const scope = {
         canViewMO: !0, canViewMS: !1,
         canViewAllMarkets: !0, canViewAllStaff: !0,
         allowedMarketIds: [], allowedUserIds: [],
         canManage: !0, canSubmitReports: !1
       };
-      const moRpts = await Pl(scope, t);
+      const moRpts = await Pl(scope, t, "MO");
       setMoReports(moRpts);
-      // Fetch PO reports (all, then filter by date client-side)
-      const poRpts = await fetchAllPOReports();
+      // Fetch PO reports for the selected date only (not all-time). This avoids
+      // a stale market_id lingering in the submitted set from a different date.
+      const poMarketIds = (mkts || []).filter(mk => mk.team === "PO" && (dashRegion === "all" || mk.region === dashRegion)).map(mk => mk.id);
+      let poRpts = [];
+      if (poMarketIds.length > 0) {
+        poRpts = await fetchPOReportsByDate(poMarketIds, t);
+      }
       setPoReports(poRpts);
     } catch (err) {
       console.error("Failed to load manager dashboard:", err);
@@ -63977,13 +64178,18 @@ function MoPoManagerDashboard() {
     }
   };
 
-  E.useEffect(() => { load() }, [t]);
+  E.useEffect(() => { load() }, [t, dashRegion]);
 
+  // Markets shown on this dashboard: MO markets + PO offices only. MS markets
+  // are deliberately excluded — this is an MO/PO manager view.
   const moMarkets = markets.filter(m => m.team === "MO" && (dashRegion === "all" || m.region === dashRegion));
   const poMarkets = markets.filter(m => m.team === "PO" && (dashRegion === "all" || m.region === dashRegion));
   // Only count submissions from markets in the selected region (prevents negative pending)
   const moMarketIdSet = new Set(moMarkets.map(m => m.id));
   const poMarketIdSet = new Set(poMarkets.map(m => m.id));
+  // moReports is already date+type scoped (Pl scope "MO", date t). poReports is
+  // already date-scoped via fetchPOReportsByDate. We still guard the date for
+  // PO in case a future caller passes all-time data.
   const moSubmittedIds = new Set(moReports.filter(r => moMarketIdSet.has(r.market_id)).map(r => r.market_id));
   const poSubmittedIds = new Set(poReports.filter(r => {
     if (!r.date) return false;
@@ -63993,6 +64199,44 @@ function MoPoManagerDashboard() {
 
   const moPending = Math.max(0, moMarkets.length - moSubmittedIds.size);
   const poPending = Math.max(0, poMarkets.length - poSubmittedIds.size);
+
+  // Apply the submission-status filter to the displayed grids.
+  // The stats row above stays on the full region counts so the manager always
+  // sees totals; only the grid below narrows to the chosen view.
+  const moDisplayMarkets = moMarkets.filter(mk =>
+    statusFilter === "all" ? true :
+    statusFilter === "submitted" ? moSubmittedIds.has(mk.id) :
+    !moSubmittedIds.has(mk.id)   // pending → yet to be submitted
+  );
+  const poDisplayMarkets = poMarkets.filter(mk =>
+    statusFilter === "all" ? true :
+    statusFilter === "submitted" ? poSubmittedIds.has(mk.id) :
+    !poSubmittedIds.has(mk.id)   // pending → yet to be submitted
+  );
+
+  // === Copy helpers — copy the list of yet-to-be-submitted / submitted ===
+  // Formats each entry as "Name (City · REGION)" and joins with newlines.
+  // Both MO markets and PO offices are included, labelled by team.
+  const fmtMk = mk => `${mk.name}${mk.city ? " (" + mk.city : ""}${mk.city && mk.region ? " · " : ""}${mk.region ? mk.region + ")" : (mk.city ? ")" : "")}`;
+  const copyList = async (rows, title) => {
+    if (!rows.length) { ui.error("Nothing to copy"); return; }
+    const lines = [`${title} — ${t}${dashRegion !== "all" ? " · " + dashRegion : ""}`, ""];
+    rows.forEach((mk, i) => {
+      const team = mk.team === "PO" ? "PO" : "MO";
+      lines.push(`${i + 1}. [${team}] ${fmtMk(mk)}`);
+    });
+    try {
+      const ok = await copyReportToClipboard(lines.join("\n"));
+      ok ? ui.success(`Copied ${rows.length} market(s) to clipboard`) : ui.info("Copy failed");
+    } catch { ui.error("Failed to copy"); }
+  };
+  // Pending (yet to be submitted) and submitted lists for both teams
+  const moPendingList = moMarkets.filter(mk => !moSubmittedIds.has(mk.id));
+  const poPendingList = poMarkets.filter(mk => !poSubmittedIds.has(mk.id));
+  const moSubmittedList = moMarkets.filter(mk => moSubmittedIds.has(mk.id));
+  const poSubmittedList = poMarkets.filter(mk => poSubmittedIds.has(mk.id));
+  const allPendingList = [...moPendingList, ...poPendingList];
+  const allSubmittedList = [...moSubmittedList, ...poSubmittedList];
 
   const stats = [
     { label: "MO Markets", value: moMarkets.length, color: "#047857", borderColor: "border-emerald-600" },
@@ -64004,14 +64248,18 @@ function MoPoManagerDashboard() {
   ];
 
   // Render a market status grid (reusable for MO and PO)
-  const renderMarketGrid = (mkts, submittedIds, label, accentColor) => m.jsxs(Je, {
+  const renderMarketGrid = (mkts, submittedIds, label, accentColor) => {
+    // Count submitted within the (possibly filtered) list so the
+    // "X of Y submitted" line stays correct under every status filter.
+    const displayedSubmitted = mkts.filter(mk => submittedIds.has(mk.id)).length;
+    return m.jsxs(Je, {
     className: "p-5",
     children: [m.jsxs("h3", {
       className: "text-sm font-bold text-gray-800 mb-4 flex items-center gap-2",
       children: [m.jsx(og, { className: accentColor, size: 16 }), label]
     }), m.jsxs("p", {
       className: "text-xs text-gray-400 mb-3",
-      children: [submittedIds.size, " of ", mkts.length, " submitted"]
+      children: [displayedSubmitted, " of ", mkts.length, " submitted"]
     }), loading ? m.jsx("div", {
       className: "space-y-2",
       children: Array.from({ length: 4 }).map((_, i) => m.jsx(Zn, { className: "h-12 rounded-lg" }, i))
@@ -64044,6 +64292,7 @@ function MoPoManagerDashboard() {
       })
     })]
   });
+  };
 
   return m.jsxs("div", {
     className: "space-y-5",
@@ -64081,6 +64330,47 @@ function MoPoManagerDashboard() {
       }, reg))
     }),
 
+    // Submission status filter — click to filter the grids below.
+    // "Yet to be Submitted" highlights markets/offices that have NOT reported
+    // for the selected date; "Submitted" shows the ones that have.
+    // Copy buttons next to each filter copy that list to the clipboard.
+    m.jsxs("div", {
+      className: "flex flex-wrap items-center gap-1.5",
+      children: [
+        m.jsx("span", { className: "text-[10px] font-bold uppercase text-gray-400 mr-1", children: "Show:" }),
+        m.jsx("button", {
+          onClick: () => setStatusFilter("all"),
+          className: `text-[10px] font-bold uppercase px-2.5 py-1.5 rounded-lg border transition-all
+            ${statusFilter === "all" ? "bg-gray-700 text-white border-gray-700" : "bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100"}`,
+          children: `All (${moMarkets.length + poMarkets.length})`
+        }),
+        m.jsxs("button", {
+          onClick: () => setStatusFilter("pending"),
+          className: `text-[10px] font-bold uppercase px-2.5 py-1.5 rounded-lg border transition-all
+            ${statusFilter === "pending" ? "bg-red-500 text-white border-red-500" : "bg-red-50 text-red-600 border-red-200 hover:bg-red-100"}`,
+          children: [`Yet to be Submitted (${moPending + poPending})`]
+        }),
+        allPendingList.length > 0 && m.jsx("button", {
+          title: "Copy yet-to-be-submitted list",
+          onClick: () => copyList(allPendingList, "Yet to be Submitted"),
+          className: "text-[10px] font-bold uppercase px-2 py-1.5 rounded-lg border border-red-300 bg-white text-red-600 hover:bg-red-50 inline-flex items-center gap-1",
+          children: [m.jsx(uj, { size: 11 }), "Copy"]
+        }),
+        m.jsxs("button", {
+          onClick: () => setStatusFilter("submitted"),
+          className: `text-[10px] font-bold uppercase px-2.5 py-1.5 rounded-lg border transition-all
+            ${statusFilter === "submitted" ? "bg-emerald-500 text-white border-emerald-500" : "bg-emerald-50 text-emerald-600 border-emerald-200 hover:bg-emerald-100"}`,
+          children: [`Submitted (${moSubmittedIds.size + poSubmittedIds.size})`]
+        }),
+        allSubmittedList.length > 0 && m.jsx("button", {
+          title: "Copy submitted list",
+          onClick: () => copyList(allSubmittedList, "Submitted"),
+          className: "text-[10px] font-bold uppercase px-2 py-1.5 rounded-lg border border-emerald-300 bg-white text-emerald-600 hover:bg-emerald-50 inline-flex items-center gap-1",
+          children: [m.jsx(uj, { size: 11 }), "Copy"]
+        })
+      ]
+    }),
+
     // Stats row
     m.jsx(nx, {
       stats: stats,
@@ -64089,10 +64379,10 @@ function MoPoManagerDashboard() {
     }),
 
     // MO Market Status grid
-    renderMarketGrid(moMarkets, moSubmittedIds, "MO Market Status", "text-emerald-500"),
+    renderMarketGrid(moDisplayMarkets, moSubmittedIds, "MO Market Status", "text-emerald-500"),
 
     // PO Office Status grid
-    renderMarketGrid(poMarkets, poSubmittedIds, "PO Office Status", "text-cyan-500")
+    renderMarketGrid(poDisplayMarkets, poSubmittedIds, "PO Office Status", "text-cyan-500")
     ]
   });
 }
