@@ -60204,6 +60204,13 @@ function ReportVerificationPage() {
   //     Results tab to that single market. null = no market filter.
   const [finalFilter, setFinalFilter] = E.useState("all");
   const [finalMarketFilter, setFinalMarketFilter] = E.useState(null);
+  // Set of market ids whose "Not Matched" breakdown is expanded in the table
+  const [expandedBreakdown, setExpandedBreakdown] = E.useState(() => new Set());
+  const toggleBreakdown = (id) => setExpandedBreakdown(prev => {
+    const next = new Set(prev);
+    next.has(id) ? next.delete(id) : next.add(id);
+    return next;
+  });
 
   const myMarketIds = E.useMemo(() => new Set((assignedMarkets || []).map(mk => mk.id)), [assignedMarkets]);
   const myRegions = E.useMemo(() => {
@@ -60412,6 +60419,84 @@ function ReportVerificationPage() {
       }, "image/png");
     } catch (err) {
       ui.error("Screenshot failed: " + (err.message || "unknown error"));
+    }
+  };
+
+  // === Export the Final Report table to Excel (.xlsx) ===
+  // Builds a worksheet that mirrors the on-screen table: a green header row,
+  // one row per market, and for "Not Matched" entries a breakdown block showing
+  // Submitted vs Baseline per stock type/field plus the discrepancy lines.
+  // SheetJS is loaded from CDN on first use (same pattern as html2canvas).
+  const exportFinalReportExcel = async () => {
+    try {
+      if (!window.XLSX) {
+        ui.info("Loading Excel tool...");
+        await new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = "https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js";
+          script.onload = resolve;
+          script.onerror = () => reject(new Error("Failed to load Excel library"));
+          document.head.appendChild(script);
+        });
+      }
+      const XLSX = window.XLSX;
+      const rows = finalReportTable; // full table (ignore in-page category filter)
+      const fmtDate = d => {
+        const p = (d || "").split("-");
+        return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : d;
+      };
+      const stockTypes = [
+        { key: "new_stock", label: "New" },
+        { key: "normal_stock", label: "Normal" },
+        { key: "faulty", label: "Faulty" },
+        { key: "new01", label: "NEW01" }
+      ];
+      const fields = [
+        { key: "smart", label: "SMART" },
+        { key: "tpos", label: "TPOS" },
+        { key: "mpos", label: "MPOS" }
+      ];
+      // Build AOA (array-of-arrays). Header row first.
+      const aoa = [];
+      aoa.push([`FINAL REPORT — ${dateStr}${dashRegion !== "all" ? " · " + dashRegion : ""}`]);
+      aoa.push(["DATE", "MARKET/MAIN OFFICE", "OFFICER", "REPORT STATUS"]);
+      rows.forEach(r => {
+        aoa.push([fmtDate(r.date), r.marketName, r.officer, r.status]);
+        // Not Matched breakdown: one line per stock type with Physical and System
+        // values in separate columns per field, followed by the discrepancy lines.
+        if (r.statusKey === "mismatch" && r.breakdown) {
+          aoa.push(["", "— Not Matched Breakdown —", "", "", "", "", "", ""]);
+          aoa.push(["", "STOCK TYPE", "SMART Physical", "SMART System", "TPOS Physical", "TPOS System", "MPOS Physical", "MPOS System"]);
+          stockTypes.forEach(st => {
+            const s = r.breakdown.submitted[st.key] || {};
+            const b = r.breakdown.baseline[st.key] || {};
+            aoa.push([
+              "",
+              st.label,
+              s.smart || 0, b.smart || 0,
+              s.tpos || 0, b.tpos || 0,
+              s.mpos || 0, b.mpos || 0
+            ]);
+          });
+          if (r.discrepancies && r.discrepancies.length > 0) {
+            r.discrepancies.forEach(d => aoa.push(["", "• " + d, "", "", "", "", "", ""]));
+          }
+        }
+      });
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      // Merge the title across all 5 columns (A1:E1) so it spans the breakdown rows too.
+      ws["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 7 } }];
+      // Column widths (in characters). Columns B–H host the breakdown block too.
+      ws["!cols"] = [
+        { wch: 12 }, { wch: 38 }, { wch: 30 }, { wch: 18 },
+        { wch: 16 }, { wch: 14 }, { wch: 14 }, { wch: 14 }
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Final Report");
+      XLSX.writeFile(wb, `final_report_${dateStr}${dashRegion !== "all" ? "_" + dashRegion : ""}.xlsx`);
+      ui.success("Excel downloaded");
+    } catch (err) {
+      ui.error("Excel export failed: " + (err.message || "unknown error"));
     }
   };
 
@@ -60654,6 +60739,53 @@ function ReportVerificationPage() {
     return { matched, mismatch, nobaseline, notsubmitted };
   }, [myMarkets, enrichedMatches]);
 
+  // === Final Report table — one row per market for the screenshot/download view ===
+  // Columns: DATE | MARKET/MAIN OFFICE | OFFICER | REPORT STATUS
+  // Status values match the image layout: "Submitted" (matched), "Not Matched",
+  // "POSP Not Set", "Awaiting Report" (not submitted). statusKey drives row
+  // coloring (problem rows get a red tint). Officer falls back to "—" when no
+  // report was submitted (we can't know who would have filed it).
+  const finalReportTable = E.useMemo(() => {
+    const byMarket = new Map();
+    myMarkets.forEach(mk => byMarket.set(mk.id, { market: mk, row: null }));
+    enrichedMatches.forEach(r => {
+      const entry = byMarket.get(r.market_id);
+      if (entry) entry.row = r;
+    });
+    const rows = [];
+    byMarket.forEach(({ market, row }) => {
+      let status, statusKey, officer;
+      let breakdown = null;     // { submitted, baseline } for mismatch rows
+      let discrepancies = null; // string[] for mismatch rows
+      if (!row) {
+        status = "Awaiting Report"; statusKey = "notsubmitted"; officer = "—";
+      } else if (!row.baseline_exists) {
+        status = "POSP Not Set"; statusKey = "nobaseline";
+        officer = row.officer_name || "—";
+      } else if (isRowMismatch(row)) {
+        status = "Not Matched"; statusKey = "mismatch";
+        officer = row.officer_name || "—";
+        breakdown = extractMatchBreakdown(row);
+        discrepancies = getAllDiscrepancies(row);
+      } else {
+        status = "Submitted"; statusKey = "matched";
+        officer = row.officer_name || "—";
+      }
+      rows.push({
+        date: dateStr,
+        marketName: market.name + (market.city ? " (" + market.city + ")" : ""),
+        market: market,
+        officer: officer,
+        status: status,
+        statusKey: statusKey,
+        region: market.region || "",
+        breakdown: breakdown,
+        discrepancies: discrepancies
+      });
+    });
+    return rows;
+  }, [myMarkets, enrichedMatches, dateStr]);
+
   // Helper: copy a categorized market list to the clipboard
   const copyFinalList = async (rows, title) => {
     if (!rows.length) { ui.error("Nothing to copy"); return; }
@@ -60800,8 +60932,8 @@ function ReportVerificationPage() {
   // === Helper: generate the plain-text summary for copying ===
   const mismatchSummaryText = E.useMemo(() => {
     const mismatches = enrichedMatches.filter(r => isRowMismatch(r) && r.baseline_exists);
-    if (mismatches.length === 0) return "POSP Stock Verification — " + dateStr + "\n\nAll reports fully matched. No discrepancies.";
-    const lines = ["POSP Stock Verification — " + dateStr, "", "Mismatches (" + mismatches.length + "):", ""];
+    if (mismatches.length === 0) return "Close of Business Summary — " + dateStr + "\n\nAll reports fully matched. No discrepancies.";
+    const lines = ["Close of Business Summary — " + dateStr, "", "Mismatches (" + mismatches.length + "):", ""];
     mismatches.forEach((row, i) => {
       lines.push((i + 1) + ". " + (row.officer_name || "Unknown") + " (" + row.report_type + ") — " + (row.market_name || "—") + ", " + (row.market_region || "—"));
       const discs = getAllDiscrepancies(row);
@@ -60953,8 +61085,34 @@ function ReportVerificationPage() {
     className: "space-y-5",
     children: [
       m.jsxs("div", { children: [
-        m.jsxs("h1", { className: "text-xl font-extrabold text-gray-800 flex items-center gap-2", children: [m.jsx(ao, { className: "text-emerald-600", size: 22 }), "Report Verification"] }),
-        m.jsx("p", { className: "text-xs text-gray-400 mt-1", children: "Fill POSP stock for your markets first, then verify MO and PO reports against them. Mismatches show a discrepancy write-up." })
+        m.jsxs("h1", { className: "text-xl font-extrabold text-gray-800 flex items-center gap-2", children: [m.jsx(ao, { className: "text-emerald-600", size: 22 }), "Report Verification"] })
+      ]}),
+
+      // Date picker + the 3 wide, color-differentiated tab buttons. Each tab
+      // button takes an equal share of the row (flex-1) and is filled with its
+      // own colour when active (indigo / emerald / purple).
+      m.jsxs("div", { className: "space-y-3", children: [
+        m.jsxs("div", { className: "flex flex-wrap items-end gap-3", children: [
+          m.jsxs("div", { className: "flex flex-col gap-1", children: [m.jsx(Qe, { className: "text-[10px] font-bold text-gray-400 uppercase", children: "Date" }), m.jsx(yt, { type: "date", value: dateStr, onChange: t => setDateStr(t.target.value), className: "h-9 w-40 text-xs" })] }),
+          m.jsx(ht, { size: "sm", variant: "outline", onClick: () => setDateStr(new Date().toISOString().split("T")[0]), className: "h-9 text-xs", children: "Today" })
+        ]}),
+        m.jsx("div", { className: "flex flex-wrap gap-2", children: [
+          m.jsx("button", {
+            onClick: () => setTab("baseline"),
+            className: `flex-1 min-w-[120px] px-4 py-3 text-sm font-extrabold rounded-xl transition-all border-2 ${tab === "baseline" ? "bg-indigo-600 text-white border-indigo-600 shadow-md" : "bg-white text-indigo-600 border-indigo-200 hover:bg-indigo-50"}`,
+            children: "POSP Stock"
+          }),
+          m.jsx("button", {
+            onClick: () => setTab("results"),
+            className: `flex-1 min-w-[120px] px-4 py-3 text-sm font-extrabold rounded-xl transition-all border-2 ${tab === "results" ? "bg-emerald-600 text-white border-emerald-600 shadow-md" : "bg-white text-emerald-600 border-emerald-200 hover:bg-emerald-50"}`,
+            children: "Match Results"
+          }),
+          m.jsx("button", {
+            onClick: () => setTab("finalreport"),
+            className: `flex-1 min-w-[120px] px-4 py-3 text-sm font-extrabold rounded-xl transition-all border-2 ${tab === "finalreport" ? "bg-purple-600 text-white border-purple-600 shadow-md" : "bg-white text-purple-600 border-purple-200 hover:bg-purple-50"}`,
+            children: "Final Report"
+          })
+        ]})
       ]}),
 
       // Region picker — managers can filter all verification data by region.
@@ -60991,24 +61149,20 @@ function ReportVerificationPage() {
         ]
       }),
 
-      m.jsxs(Je, {
-        className: "p-4",
-        children: [m.jsxs("div", {
-          className: "flex flex-wrap items-end gap-3 justify-between",
-          children: [m.jsxs("div", { className: "flex flex-wrap items-end gap-3", children: [
-            m.jsxs("div", { className: "flex flex-col gap-1", children: [m.jsx(Qe, { className: "text-[10px] font-bold text-gray-400 uppercase", children: "Date" }), m.jsx(yt, { type: "date", value: dateStr, onChange: t => setDateStr(t.target.value), className: "h-9 w-40 text-xs" })] }),
-            m.jsx(ht, { size: "sm", variant: "outline", onClick: () => setDateStr(new Date().toISOString().split("T")[0]), className: "h-9 text-xs", children: "Today" })
-          ]}),
-          m.jsxs("div", { className: "flex gap-1 bg-gray-100 p-0.5 rounded-lg", children: [
-            m.jsx("button", { onClick: () => setTab("baseline"), className: `px-3 py-1.5 text-xs font-bold rounded-md transition-all ${tab === "baseline" ? "bg-white text-indigo-700 shadow-sm" : "text-gray-400"}`, children: "POSP Stock" }),
-            m.jsx("button", { onClick: () => setTab("results"), className: `px-3 py-1.5 text-xs font-bold rounded-md transition-all ${tab === "results" ? "bg-white text-emerald-700 shadow-sm" : "text-gray-400"}`, children: "Match Results" })
-          ]})
-        ]})
-      ]}),
-
       loading ? m.jsx("div", { className: "space-y-3", children: Array.from({ length: 4 }).map((_, i) => m.jsx(Je, { className: "p-4", children: m.jsx(Zn, { className: "h-32" }) }, i)) })
       : tab === "baseline" ? (
         m.jsxs("div", { className: "space-y-3", children: [
+          // Big differentiated banner describing what this tab does.
+          m.jsxs("div", {
+            className: "rounded-xl p-5 flex items-center gap-4",
+            style: { background: "linear-gradient(135deg, #eef2ff 0%, #e0e7ff 100%)", border: "1px solid #c7d2fe" },
+            children: [
+              m.jsx("div", { className: "w-12 h-12 rounded-xl bg-indigo-600 flex items-center justify-center shrink-0", children: m.jsx(qi, { className: "text-white", size: 24 }) }),
+              m.jsxs("div", { children: [
+                m.jsx("h2", { className: "text-lg font-extrabold text-indigo-900", children: "POSP Stock" })
+              ]})
+            ]
+          }),
           m.jsxs("div", { className: "flex items-center gap-2 mb-1", children: [
             m.jsx(qi, { className: "text-indigo-500", size: 16 }),
             m.jsxs("h3", { className: "text-sm font-bold text-gray-800", children: ["POSP Stock for ", dateStr, m.jsxs("span", { className: "text-xs font-normal text-gray-400 ml-2", children: ["(", myMarkets.length, " market", myMarkets.length === 1 ? "" : "s", ")"] })] })
@@ -61018,8 +61172,19 @@ function ReportVerificationPage() {
             m.jsx("p", { className: "text-sm font-medium text-gray-500", children: noMarketsAssigned ? "No markets assigned" : "No MO markets to set POSP stock for" })
           ]}) : m.jsx("div", { className: "grid grid-cols-1 lg:grid-cols-2 gap-3", children: myMarkets.map(mk => renderBaselineCard(mk)) })
         ]})
-      ) : (
+      ) : tab === "results" ? (
         m.jsxs("div", { className: "space-y-3", children: [
+          // Big differentiated banner describing what this tab does.
+          m.jsxs("div", {
+            className: "rounded-xl p-5 flex items-center gap-4",
+            style: { background: "linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%)", border: "1px solid #a7f3d0" },
+            children: [
+              m.jsx("div", { className: "w-12 h-12 rounded-xl bg-emerald-600 flex items-center justify-center shrink-0", children: m.jsx(ao, { className: "text-white", size: 24 }) }),
+              m.jsxs("div", { children: [
+                m.jsx("h2", { className: "text-lg font-extrabold text-emerald-900", children: "Match Results" })
+              ]})
+            ]
+          }),
           m.jsxs("div", { className: "flex items-center gap-2 mb-1", children: [
             m.jsx(ao, { className: "text-emerald-500", size: 16 }),
             m.jsxs("h3", { className: "text-sm font-bold text-gray-800", children: ["Match Results — ", dateStr, m.jsxs("span", { className: "text-xs font-normal text-gray-400 ml-2", children: ["(", finalMarketFilter ? finalMarketFiltered.length : enrichedMatches.length, " report", (finalMarketFilter ? finalMarketFiltered.length : enrichedMatches.length) === 1 ? "" : "s", " · ", summary.mo, " MO · ", summary.po, " PO)"] })] })
@@ -61041,26 +61206,58 @@ function ReportVerificationPage() {
           (finalMarketFilter ? finalMarketFiltered : enrichedMatches).length === 0 ? m.jsxs(Je, { className: "p-10 text-center", children: [
             m.jsx("div", { className: "w-14 h-14 mx-auto mb-3 rounded-full bg-gray-100 flex items-center justify-center", children: m.jsx(ao, { className: "text-gray-300", size: 28 }) }),
             m.jsx("p", { className: "text-sm font-medium text-gray-500", children: finalMarketFilter ? "No reports for this market on this date" : "No MO or PO reports submitted on this date" })
-          ]}) : m.jsx(m.Fragment, { children: (finalMarketFilter ? finalMarketFiltered : enrichedMatches).map(row => renderMatchCard(row)) }),
+          ]}) : m.jsx(m.Fragment, { children: (finalMarketFilter ? finalMarketFiltered : enrichedMatches).map(row => renderMatchCard(row)) })
+        ]})
+      ) : tab === "finalreport" ? (
+        m.jsxs("div", { className: "space-y-3", children: [
 
-          // === Final Report — categorized market lists ===
-          // Click a category chip to filter, click a market name to narrow the
-          // Match Results list to that market, or use Copy to copy the list.
+          // Big differentiated banner describing what this tab does.
+          m.jsxs("div", {
+            className: "rounded-xl p-5 flex items-center gap-4",
+            style: { background: "linear-gradient(135deg, #faf5ff 0%, #f3e8ff 100%)", border: "1px solid #e9d5ff" },
+            children: [
+              m.jsx("div", { className: "w-12 h-12 rounded-xl bg-purple-600 flex items-center justify-center shrink-0", children: m.jsx(og, { className: "text-white", size: 24 }) }),
+              m.jsxs("div", { children: [
+                m.jsx("h2", { className: "text-lg font-extrabold text-purple-900", children: "Final Report" })
+              ]})
+            ]
+          }),
+
+          // === Final Report — screenshot-ready table (DATE | MARKET/MAIN OFFICE | OFFICER | REPORT STATUS) ===
+          // Styled to match the requested layout: green header bar, alternating
+          // light-green/white rows, centered text, problem rows tinted red.
+          // A Download button screenshots the table via html2canvas so it can be
+          // shared exactly as shown. Category chips filter the rows; clicking a
+          // market name still filters the Match Results list above.
           m.jsxs(Je, {
-            className: "p-5 border-t-2 border-purple-200",
+            className: "p-5",
             children: [
               m.jsxs("div", {
                 className: "flex items-center justify-between mb-3 flex-wrap gap-2",
                 children: [
                   m.jsxs("div", { children: [
-                    m.jsxs("h3", { className: "text-sm font-bold text-gray-800 flex items-center gap-2", children: [m.jsx(og, { className: "text-purple-500", size: 16 }), "Final Report — ", dateStr] }),
-                    m.jsx("p", { className: "text-[11px] text-gray-400 mt-0.5", children: "Click a market name to filter Match Results, or Copy to copy the list" })
+                    m.jsxs("h3", { className: "text-sm font-bold text-gray-800 flex items-center gap-2", children: [m.jsx(og, { className: "text-purple-500", size: 16 }), "Final Report — ", dateStr, dashRegion !== "all" ? " · " + dashRegion : ""] }),
+                    m.jsx("p", { className: "text-[11px] text-gray-400 mt-0.5", children: "Click a market name to filter Match Results · Download to save the table as an image · Excel to export as .xlsx" })
+                  ]}),
+                  m.jsxs("div", { className: "flex items-center gap-2", children: [
+                    m.jsxs(ht, {
+                      size: "sm",
+                      onClick: () => exportFinalReportExcel(),
+                      className: "h-9 text-xs bg-emerald-600 hover:bg-emerald-700 text-white font-bold",
+                      children: [m.jsx(uj, { size: 14, className: "mr-1" }), "Excel"]
+                    }),
+                    m.jsxs(ht, {
+                      size: "sm",
+                      onClick: () => screenshotCard("finalReportTable", `final_report_${dateStr}${dashRegion !== "all" ? "_" + dashRegion : ""}.png`),
+                      className: "h-9 text-xs bg-purple-600 hover:bg-purple-700 text-white font-bold",
+                      children: [m.jsx(cp2, { size: 14, className: "mr-1" }), "Download"]
+                    })
                   ]})
                 ]
               }),
               // Category chips
               m.jsx("div", { className: "flex flex-wrap gap-1.5 mb-3", children: [
-                { key: "all", label: `All (${myMarkets.length})`, color: "gray" },
+                { key: "all", label: `All (${finalReportTable.length})`, color: "gray" },
                 { key: "matched", label: `Matched (${finalReport.matched.length})`, color: "emerald" },
                 { key: "mismatch", label: `Not Matched (${finalReport.mismatch.length})`, color: "red" },
                 { key: "notsubmitted", label: `Not Submitted (${finalReport.notsubmitted.length})`, color: "amber" },
@@ -61081,47 +61278,173 @@ function ReportVerificationPage() {
                 }, cat.key);
               })}),
 
-              // The active category's market list
+              // The table itself. We register it in cardElements so screenshotCard
+              // can capture it. Rows are filtered by the active category chip.
               (() => {
-                const lists = {
-                  all: { rows: myMarkets, title: "All Markets", color: "#374151" },
-                  matched: { rows: finalReport.matched, title: "Matched", color: "#15803d" },
-                  mismatch: { rows: finalReport.mismatch, title: "Not Matched", color: "#b91c1c" },
-                  notsubmitted: { rows: finalReport.notsubmitted, title: "Not Submitted", color: "#b45309" },
-                  nobaseline: { rows: finalReport.nobaseline, title: "POSP Not Set", color: "#4338ca" }
-                }[finalFilter];
-                return m.jsxs("div", { children: [
-                  m.jsxs("div", { className: "flex items-center justify-between mb-2", children: [
-                    m.jsxs("span", { className: "text-xs font-bold", style: { color: lists.color }, children: [lists.title, " (", lists.rows.length, ")"] }),
-                    lists.rows.length > 0 && m.jsxs("button", {
-                      onClick: () => copyFinalList(lists.rows, lists.title),
-                      className: "text-[10px] font-bold uppercase px-2 py-1 rounded-md border border-purple-300 bg-white text-purple-600 hover:bg-purple-50 inline-flex items-center gap-1",
-                      children: [m.jsx(uj, { size: 11 }), "Copy List"]
-                    })
-                  ]}),
-                  lists.rows.length === 0 ? m.jsx("p", { className: "text-xs text-gray-400 py-3 text-center", children: "No markets in this category" })
-                  : m.jsx("div", { className: "flex flex-wrap gap-1.5", children: lists.rows.map(mk => {
-                    const selected = finalMarketFilter === mk.id;
-                    return m.jsxs("div", {
-                      className: `inline-flex items-center gap-1 rounded-lg border text-[11px] font-medium px-2 py-1 transition-all
-                        ${selected ? "bg-blue-600 text-white border-blue-600" : "bg-white text-gray-700 border-gray-200 hover:border-purple-300 hover:bg-purple-50"}`,
-                      children: [
-                        m.jsx("button", {
-                          title: "Filter Match Results by this market",
-                          onClick: () => setFinalMarketFilter(selected ? null : mk.id),
-                          className: "cursor-pointer focus:outline-none",
-                          children: `${mk.name}${mk.region ? " · " + mk.region : ""}`
-                        }),
-                        m.jsx("button", {
-                          title: "Copy market name",
-                          onClick: () => copyOneMarket(mk),
-                          className: `shrink-0 ${selected ? "text-white/80 hover:text-white" : "text-gray-300 hover:text-purple-600"}`,
-                          children: m.jsx(uj, { size: 10 })
+                const visibleRows = finalFilter === "all"
+                  ? finalReportTable
+                  : finalReportTable.filter(r => r.statusKey === finalFilter);
+                const fmtDate = d => {
+                  // dd/mm/yyyy to match the requested layout
+                  const p = (d || "").split("-");
+                  return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : d;
+                };
+                // Status text color: green for Submitted, red for problem rows
+                const statusColor = k => k === "matched" ? "#15803d"
+                  : (k === "mismatch" || k === "notsubmitted") ? "#b91c1c"
+                  : "#b45309"; // nobaseline = amber/red-brown
+                // Row background: alternate light-green/white, with a red wash
+                // on problem rows so they stand out (matches the red outline
+                // highlights in the requested layout).
+                const rowBg = (k, i) => {
+                  const base = i % 2 === 0 ? "#DCEFD9" : "#FFFFFF";
+                  if (k === "matched") return base;
+                  if (k === "mismatch") return i % 2 === 0 ? "#F8D7D7" : "#FCE7E7";
+                  if (k === "notsubmitted") return i % 2 === 0 ? "#FBE5C2" : "#FDF1DC";
+                  if (k === "nobaseline") return i % 2 === 0 ? "#E0E0F8" : "#EEEDFB";
+                  return base;
+                };
+                return m.jsx("div", {
+                  ref: el => { if (el) cardElements.current["finalReportTable"] = el; },
+                  children: m.jsxs("table", {
+                    style: { width: "100%", borderCollapse: "collapse", fontFamily: "Arial, Calibri, sans-serif", fontSize: "13px" },
+                    children: [
+                      m.jsx("thead", { children: m.jsx("tr", {
+                        style: { backgroundColor: "#4C9A4C", color: "#FFFFFF", fontWeight: "bold" },
+                        children: [
+                          { w: "17%", t: "DATE" }, { w: "33%", t: "MARKET/MAIN OFFICE" },
+                          { w: "33%", t: "OFFICER" }, { w: "17%", t: "REPORT STATUS" }
+                        ].map(c => m.jsx("th", {
+                          style: { padding: "10px 8px", textAlign: "center", borderRight: "2px solid #2F6B2F", textTransform: "uppercase", letterSpacing: "0.4px" },
+                          children: c.t
+                        }, c.t))
+                      }) }),
+                      m.jsx("tbody", { children: visibleRows.length === 0
+                        ? [m.jsx("tr", { children: m.jsx("td", {
+                            colSpan: 4,
+                            style: { padding: "24px", textAlign: "center", color: "#9CA3AF", border: "1px solid #D1E7D1" },
+                            children: "No markets in this category"
+                          }) }, "empty")]
+                        : visibleRows.flatMap((r, i) => {
+                          const out = [];
+                          const expanded = expandedBreakdown.has(r.market.id);
+                          out.push(m.jsxs("tr", {
+                            style: { backgroundColor: rowBg(r.statusKey, i) },
+                            children: [
+                              m.jsx("td", { style: { padding: "9px 8px", textAlign: "center", color: "#000000", borderRight: "2px solid #2F6B2F", borderTop: "1px solid #C8E6C8" }, children: fmtDate(r.date) }),
+                              m.jsx("td", { style: { padding: "9px 8px", textAlign: "center", color: "#000000", borderRight: "2px solid #2F6B2F", borderTop: "1px solid #C8E6C8" }, children:
+                                m.jsx("button", {
+                                  title: "Filter Match Results by this market",
+                                  onClick: () => setFinalMarketFilter(finalMarketFilter === r.market.id ? null : r.market.id),
+                                  style: { background: "none", border: "none", cursor: "pointer", color: finalMarketFilter === r.market.id ? "#1D4ED8" : "#000000", fontWeight: finalMarketFilter === r.market.id ? "bold" : "normal", textDecoration: "underline", textDecorationColor: finalMarketFilter === r.market.id ? "#1D4ED8" : "transparent" },
+                                  children: r.marketName
+                                })
+                              }),
+                              m.jsx("td", { style: { padding: "9px 8px", textAlign: "center", color: "#000000", borderRight: "2px solid #2F6B2F", borderTop: "1px solid #C8E6C8" }, children: r.officer }),
+                              m.jsx("td", { style: { padding: "9px 8px", textAlign: "center", color: "#000000", fontWeight: "bold", borderTop: "1px solid #C8E6C8" }, children:
+                                r.statusKey === "mismatch"
+                                  ? m.jsxs("button", {
+                                      onClick: () => toggleBreakdown(r.market.id),
+                                      title: expanded ? "Hide breakdown" : "Show breakdown",
+                                      style: { background: "none", border: "none", cursor: "pointer", color: statusColor(r.statusKey), fontWeight: "bold", textDecoration: "underline" },
+                                      children: [r.status, " ", expanded ? "▲" : "▼"]
+                                    })
+                                  : m.jsx("span", { style: { color: statusColor(r.statusKey) }, children: r.status })
+                              })
+                            ]
+                          }, r.market.id));
+                          // Expandable breakdown sub-row for Not Matched entries.
+                          // Shows each stock type (New / Normal / Faulty / NEW01) with
+                          // Submitted vs Baseline for Smart / TPOS / MPOS, plus the
+                          // discrepancy lines. Differing cells are highlighted red.
+                          if (r.statusKey === "mismatch" && expanded && r.breakdown) {
+                            const stockTypes = [
+                              { key: "new_stock", label: "New" },
+                              { key: "normal_stock", label: "Normal" },
+                              { key: "faulty", label: "Faulty" },
+                              { key: "new01", label: "NEW01" }
+                            ];
+                            const fields = [
+                              { key: "smart", label: "SMART" },
+                              { key: "tpos", label: "TPOS" },
+                              { key: "mpos", label: "MPOS" }
+                            ];
+                            const cell = (isDiff) => ({
+                              padding: "6px 5px",
+                              textAlign: "center",
+                              fontSize: "11px",
+                              color: isDiff ? "#b91c1c" : "#374151",
+                              fontWeight: isDiff ? "bold" : "normal",
+                              backgroundColor: isDiff ? "#FCE7E7" : "transparent",
+                              borderRight: "1px solid #E5D6D6",
+                              borderTop: "1px solid #E5D6D6"
+                            });
+                            out.push(m.jsx("tr", {
+                              style: { backgroundColor: "#FFF7F7" },
+                              children: m.jsx("td", {
+                                colSpan: 4,
+                                style: { padding: "10px 12px", borderRight: "2px solid #2F6B2F", borderTop: "1px solid #C8E6C8" },
+                                children: m.jsxs("div", { style: { width: "100%" }, children: [
+                                  m.jsx("div", { style: { fontSize: "10px", fontWeight: "bold", color: "#b91c1c", textTransform: "uppercase", letterSpacing: "0.4px", marginBottom: "6px" }, children: "Not Matched Breakdown" }),
+                                  m.jsx("table", {
+                                    style: { width: "100%", borderCollapse: "collapse", fontSize: "11px", fontFamily: "Arial, Calibri, sans-serif" },
+                                    children: [
+                                      m.jsx("thead", { children: m.jsx("tr", {
+                                        style: { backgroundColor: "#6B2B2B", color: "#FFFFFF" },
+                                        children: [
+                                          { t: "STOCK TYPE", w: "16%" },
+                                          { t: "SMART Physical", w: "14%" },
+                                          { t: "SMART System", w: "14%" },
+                                          { t: "TPOS Physical", w: "14%" },
+                                          { t: "TPOS System", w: "14%" },
+                                          { t: "MPOS Physical", w: "14%" },
+                                          { t: "MPOS System", w: "14%" }
+                                        ].map(c => m.jsx("th", {
+                                          style: { padding: "6px 5px", textAlign: "center", fontWeight: "bold", textTransform: "uppercase", letterSpacing: "0.3px", borderRight: "1px solid #4A1E1E" },
+                                          children: c.t
+                                        }, c.t))
+                                      }) }),
+                                      m.jsx("tbody", { children: stockTypes.map(st => {
+                                        const s = r.breakdown.submitted[st.key] || {};
+                                        const b = r.breakdown.baseline[st.key] || {};
+                                        // Build a flat list of [label, value, isDiff] so each
+                                        // Physical/System value is its own column cell.
+                                        const fieldCells = fields.flatMap(f => {
+                                          const sub = s[f.key] || 0, base = b[f.key] || 0;
+                                          return [
+                                            { val: sub, diff: sub !== base },
+                                            { val: base, diff: sub !== base }
+                                          ];
+                                        });
+                                        return m.jsxs("tr", {
+                                          children: [
+                                            m.jsx("td", { style: { padding: "6px 5px", textAlign: "center", fontWeight: "bold", color: "#374151", borderRight: "1px solid #E5D6D6", borderTop: "1px solid #E5D6D6" }, children: st.label }),
+                                            ...fieldCells.map((c, idx) => m.jsx("td", {
+                                              style: cell(c.diff),
+                                              children: c.val
+                                            }, idx))
+                                          ]
+                                        }, st.key);
+                                      }) })
+                                    ]
+                                  }),
+                                  r.discrepancies && r.discrepancies.length > 0 && m.jsx("div", {
+                                    style: { marginTop: "8px", fontSize: "11px", color: "#b91c1c" },
+                                    children: r.discrepancies.map((d, idx) => m.jsxs("div", { style: { display: "flex", alignItems: "flex-start", gap: "6px", marginTop: "2px" }, children: [
+                                      m.jsx("span", { style: { color: "#dc2626", fontWeight: "bold" }, children: "•" }),
+                                      m.jsx("span", { children: d })
+                                    ] }, idx))
+                                  })
+                                ] })
+                              })
+                            }, r.market.id + "_breakdown"));
+                          }
+                          return out;
                         })
-                      ]
-                    }, mk.id);
-                  })})
-                ]});
+                      })
+                    ]
+                  })
+                });
               })()
             ]
           }),
@@ -61134,19 +61457,18 @@ function ReportVerificationPage() {
                 className: "flex items-center justify-between mb-3",
                 children: [
                   m.jsxs("div", { children: [
-                    m.jsxs("h3", { className: "text-sm font-bold text-gray-800 flex items-center gap-2", children: [m.jsx(uj, { className: "text-blue-500", size: 16 }), "Summary for Group Sharing"] }),
-                    m.jsx("p", { className: "text-[11px] text-gray-400 mt-0.5", children: "Copy and paste into WhatsApp/Telegram to share verification results" })
+                    m.jsxs("h3", { className: "text-sm font-bold text-gray-800 flex items-center gap-2", children: [m.jsx(uj, { className: "text-blue-500", size: 16 }), "Close of Business Summary"] })
                   ]}),
                   m.jsxs(ht, {
                     size: "sm",
                     onClick: async () => {
                       try {
                         const ok = await copyReportToClipboard(mismatchSummaryText);
-                        ok ? ui.success("Summary copied to clipboard") : ui.info("Copy failed");
+                        ok ? ui.success("COB summary copied to clipboard") : ui.info("Copy failed");
                       } catch { ui.error("Failed to copy"); }
                     },
                     className: "h-9 text-xs bg-blue-600 hover:bg-blue-700 text-white font-bold",
-                    children: [m.jsx(cp2, { size: 14, className: "mr-1" }), "Copy Summary"]
+                    children: [m.jsx(cp2, { size: 14, className: "mr-1" }), "Copy COB Summary"]
                   })
                 ]
               }),
@@ -61157,7 +61479,7 @@ function ReportVerificationPage() {
             ]
           })
         ]})
-      )
+      ) : null
     ]
   });
 }
